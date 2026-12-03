@@ -1,0 +1,1044 @@
+---
+title: "PBS Utah Donor Prediction: Group Exploratory Data Analysis"
+subtitle: "MSBA Capstone Case Competition"
+author:
+  - "Abdullah Khan"
+  - "Owen Simon"
+  - "Clahan Tran"
+  - "Tama Wihongi"
+date: October 11, 2026
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction and Business Problem
+
+PBS Utah relies on recurring and one-time donations to support its programming. Given its extensive constituent database and limited fundraising resources, identifying donors with the greatest potential to become major donors can help the organization prioritize its outreach efforts.
+
+This exploratory analysis examines historical giving and engagement data to identify characteristics associated with existing donors reaching or exceeding the $1,200 annual recognized-giving threshold in the following fiscal year. The findings inform prospect pool selection, predictor development, and the construction of a predictive model designed to support fundraising prioritization.
+
+## Guiding Questions
+
+**Primary analytic question**: Which time-safe donor characteristics and behaviors are associated with a constituent whose recognized giving is greater than $0 but less than $1,200 in fiscal year *t* reaching or exceeding $1,200 in fiscal year *t+1*?
+
+- What are the source table grains, keys, and data quality limitations?
+- How can historical predictors be constructed without introducing outcome leakage?
+- How does restricting the prospect pool to current donors affect its size and historical major donor conversion coverage?
+- Which historical giving and engagement characteristics are associated with major donor conversion?
+- How can these findings inform predictor selection and prospect prioritization?
+
+## Data Inventory and Table Grain
+
+This section inventories the available source tables and identifies their respective grains, keys, and analytical roles. Understanding these relationships is necessary to construct a constituent-level analytic dataset without introducing duplicate records or overstating giving and engagement activity.
+
+DuckDB queries the source files directly, allowing large datasets to be processed efficiently without loading the complete source tables into R.
+
+```{r}
+#| output: false
+
+library(tidyverse)
+library(DBI)
+library(here)
+library(duckdb)
+library(scales)
+library(gt)
+
+# Identify source files.
+data_dir <- here("Data_Files")
+
+source_files <- list.files(
+  path = data_dir,
+  pattern = "\\.(csv|txt)$",
+  ignore.case = TRUE,
+  full.names = FALSE
+)
+
+source_files <- source_files[tolower(source_files) != "solicitation_features.csv"]
+if ("passport_viewing.csv" %in% source_files) {
+  source_files <- setdiff(source_files, "passport_viewing.txt")
+}
+names(source_files) <- tools::file_path_sans_ext(source_files)
+stopifnot(length(source_files) > 0, !anyDuplicated(names(source_files)))
+required <- c("constituents_w_memberships", "unite_payments", "soft_credits",
+              "campaign_members", "team_approach_legacy_payments")
+stopifnot(all(required %in% names(source_files)))
+
+# Establish DuckDB connection.
+con <- dbConnect(duckdb(), dbdir = ":memory:")
+
+# Create views directly from source files.
+walk2(names(source_files), source_files, function(name, file) {
+  path <- normalizePath(
+    file.path(data_dir, file),
+    winslash = "/",
+    mustWork = TRUE
+  )
+
+  dbExecute(
+    con,
+    sprintf(
+      "CREATE OR REPLACE VIEW %s AS SELECT * FROM read_csv_auto(%s)",
+      dbQuoteIdentifier(con, name),
+      dbQuoteString(con, path)
+    )
+  )
+})
+
+# Create aliases for compatibility with existing SQL queries.
+dbExecute(con, "
+  CREATE OR REPLACE VIEW constituents AS
+  SELECT * FROM constituents_w_memberships
+")
+
+dbExecute(con, "
+  CREATE OR REPLACE VIEW payments AS
+  SELECT * FROM unite_payments
+")
+
+dbExecute(con, "
+  CREATE OR REPLACE VIEW legacy AS
+  SELECT * FROM team_approach_legacy_payments
+")
+
+has_passport <- any(c("passport", "passport_viewing") %in% names(source_files))
+if ("passport_viewing" %in% names(source_files) && !"passport" %in% names(source_files)) {
+  dbExecute(con, "CREATE VIEW passport AS SELECT * FROM passport_viewing")
+}
+if (!has_passport) {
+  dbExecute(con, "CREATE TEMP VIEW passport AS SELECT CAST(NULL AS VARCHAR) AS constituent_id,
+    CAST(NULL AS INTEGER) AS fiscal_year, CAST(NULL AS DOUBLE) AS titles_viewed WHERE FALSE")
+}
+
+# Visualization settings.
+blue <- "#28649B"
+orange <- "#D68B36"
+
+theme_eda <- function() {
+  theme_minimal(base_size = 12)
+}
+
+eda_table <- function(x, caption) {
+  gt(x) |> tab_header(title = caption)
+}
+```
+
+
+```{r}
+metadata <- tribble(
+  ~source, ~grain, ~key, ~analytical_role,
+  "constituents_w_memberships", "Constituent", "Constituent ID", "Population and linkage",
+  "unite_payments", "Direct payment", "payment_id", "Direct giving history",
+  "soft_credits", "Recognition record", "Credit ID", "Recognized giving",
+  "campaign_codes", "Marketing code", "Marketing Code", "Campaign reference",
+  "campaign_members", "Constituent-campaign record", "Candidate composite key", "Solicitation exposure",
+  "passport_viewing", "Constituent-year-genre", "Candidate composite key", "Engagement",
+  "cultivation", "Constituent-year assignment", "synthetic_id + fiscal_year", "Cultivation context",
+  "officer_portfolios", "Portfolio", "portfolio_id", "Portfolio reference",
+  "team_approach_legacy_payments", "Legacy gift", "ta_account_id is an account link, not a gift key", "Historical household linkage"
+)
+inventory <- tibble(source = names(source_files), file = unname(source_files)) |>
+  left_join(metadata, by = "source") |>
+  mutate(rows = map_dbl(source, ~ as.numeric(dbGetQuery(con, sprintf(
+    "SELECT COUNT(*) AS n FROM %s", dbQuoteIdentifier(con, .x)))$n)), .after = file)
+eda_table(select(inventory, -source), "Source table inventory") |>
+  fmt_integer(columns = rows)
+
+```
+
+The source tables contain information at several levels of granularity, including constituent, payment, recognition record, campaign participation, and household giving. Transaction-level and engagement-level records must therefore be aggregated to the constituent-fiscal-year level before joining to prevent the duplication of giving amounts and behavioral activity.
+
+## Data Quality, Missingness, Duplicates, and Join Checks
+
+Before building the analytic panel, we check each table for missing values in fields that will feed the panel, duplicate keys, and referential integrity against the constituent table. We pay particular attention to two risks named in the project guidance: double-counting soft credits as payment revenue, and assigning a single legacy household gift to every linked constituent.
+
+```{r}
+missingness <- dbGetQuery(con, "
+  SELECT 'constituents' AS source, 'Constituent ID' AS field,
+         SUM(\"Constituent ID\" IS NULL)::BIGINT AS missing, COUNT(*)::BIGINT AS rows
+  FROM constituents
+  UNION ALL
+  SELECT 'payments', 'donor_id', SUM(donor_id IS NULL)::BIGINT, COUNT(*)::BIGINT FROM payments
+  UNION ALL
+  SELECT 'payments', 'credit_date', SUM(credit_date IS NULL)::BIGINT, COUNT(*)::BIGINT FROM payments
+  UNION ALL
+  SELECT 'payments', 'payment_amount', SUM(payment_amount IS NULL)::BIGINT, COUNT(*)::BIGINT FROM payments
+  UNION ALL
+  SELECT 'soft_credits', 'Soft Credit Constituent ID',
+         SUM(\"Soft Credit Constituent ID\" IS NULL)::BIGINT, COUNT(*)::BIGINT FROM soft_credits
+  UNION ALL
+  SELECT 'soft_credits', 'Credit Date', SUM(\"Credit Date\" IS NULL)::BIGINT, COUNT(*)::BIGINT FROM soft_credits
+  UNION ALL
+  SELECT 'soft_credits', 'Credit Amount', SUM(\"Credit Amount\" IS NULL)::BIGINT, COUNT(*)::BIGINT FROM soft_credits
+  UNION ALL
+  SELECT 'campaign_members', 'constituent_id', SUM(constituent_id IS NULL)::BIGINT, COUNT(*)::BIGINT FROM campaign_members
+  UNION ALL
+  SELECT 'campaign_members', 'campaign_start_date', SUM(campaign_start_date IS NULL)::BIGINT, COUNT(*)::BIGINT FROM campaign_members
+
+  UNION ALL
+  SELECT 'legacy', 'ta_account_id', SUM(ta_account_id IS NULL)::BIGINT, COUNT(*)::BIGINT FROM legacy
+") |>
+  mutate(missing_pct = percent(missing / rows, accuracy = 0.01))
+
+eda_table(
+  missingness |> mutate(missing = comma(missing), rows = comma(rows)),
+  caption = "Missingness in fields used to build the analytic panel"
+)
+```
+
+No missing values were identified in the selected fields used to construct the analytic panel. Although this indicates strong completeness across these fields, additional checks are necessary to identify duplicate records, invalid transaction amounts, and unmatched constituent identifiers.
+
+```{r}
+quality_checks <- dbGetQuery(con, "
+  WITH legacy_links AS (
+    SELECT ta_account_id, constituent_id_1 AS constituent_id FROM legacy UNION ALL
+    SELECT ta_account_id, constituent_id_2 FROM legacy UNION ALL
+    SELECT ta_account_id, constituent_id_3 FROM legacy UNION ALL
+    SELECT ta_account_id, constituent_id_4 FROM legacy UNION ALL
+    SELECT ta_account_id, constituent_id_5 FROM legacy UNION ALL
+    SELECT ta_account_id, constituent_id_6 FROM legacy UNION ALL
+    SELECT ta_account_id, constituent_id_7 FROM legacy
+  )
+  SELECT 'Duplicate Constituent IDs' AS check_name,
+         COUNT(*) - COUNT(DISTINCT \"Constituent ID\") AS issue_count
+  FROM constituents
+  UNION ALL
+  SELECT 'Duplicate payment_id values', COUNT(*) - COUNT(DISTINCT payment_id) FROM payments
+  UNION ALL
+  SELECT 'Exact duplicate soft-credit rows',
+         (SELECT COUNT(*) FROM soft_credits) - (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM soft_credits))
+  UNION ALL
+  SELECT 'Non-positive payment amounts', COUNT(*) FROM payments WHERE payment_amount <= 0
+  UNION ALL
+  SELECT 'Non-positive soft-credit amounts', COUNT(*) FROM soft_credits WHERE \"Credit Amount\" <= 0
+  UNION ALL
+  SELECT 'Payment donor IDs without a valid constituent link', COUNT(*)
+  FROM payments p WHERE NOT EXISTS (SELECT 1 FROM constituents c WHERE p.donor_id = c.\"Constituent ID\")
+  UNION ALL
+  SELECT 'Soft-credit recipients without a valid constituent link', COUNT(*)
+  FROM soft_credits s WHERE NOT EXISTS (SELECT 1 FROM constituents c WHERE s.\"Soft Credit Constituent ID\" = c.\"Constituent ID\")
+  UNION ALL
+  SELECT 'Campaign-member rows unmatched to a constituent', COUNT(*)
+  FROM campaign_members m LEFT JOIN constituents c ON m.constituent_id = c.\"Constituent ID\"
+  WHERE c.\"Constituent ID\" IS NULL
+  UNION ALL
+  SELECT 'Nonblank legacy constituent links unmatched to a constituent', COUNT(*)
+  FROM legacy_links l LEFT JOIN constituents c ON l.constituent_id = c.\"Constituent ID\"
+  WHERE l.constituent_id IS NOT NULL AND c.\"Constituent ID\" IS NULL
+  UNION ALL
+  SELECT 'Legacy gifts with no constituent link at all', COUNT(*)
+  FROM legacy
+  WHERE constituent_id_1 IS NULL AND constituent_id_2 IS NULL AND constituent_id_3 IS NULL
+    AND constituent_id_4 IS NULL AND constituent_id_5 IS NULL AND constituent_id_6 IS NULL
+    AND constituent_id_7 IS NULL
+")
+
+eda_table(
+  quality_checks |> mutate(issue_count = comma(issue_count)),
+  caption = "Duplicate, validity, and referential-integrity checks"
+)
+```
+
+No duplicate constituent or payment identifiers were identified. However, 79 exact duplicate soft-credit records, 1,086 non-positive payment amounts, and 34 non-positive soft-credit amounts were identified.
+
+Additionally, 33,733 payment records and 79 soft-credit records lacked valid constituent links. These findings demonstrate the importance of validating transaction records before constructing constituent-level giving measures.
+
+Exact duplicate soft-credit records are removed, while non-positive transactions and records without valid constituent links are excluded from recognized-giving aggregates. Legacy household giving amounts are not directly attributed to individual constituents because doing so could overstate individual giving activity.
+
+```{r}
+account_audit <- dbGetQuery(con, "SELECT COUNT(*) AS gift_rows,
+ COUNT(DISTINCT ta_account_id) AS distinct_accounts,
+ COUNT(*) FILTER (WHERE ta_account_id IS NULL) AS missing_account_ids FROM legacy")
+eda_table(account_audit, "Legacy account grain") |> fmt_integer(columns = everything())
+```
+
+The legacy payment dataset contains 1,202,857 gift records associated with 588,843 distinct legacy accounts. The repeated account identifiers indicate that a legacy account may be associated with multiple historical gifts. Consequently, the legacy account identifier cannot be treated as a unique gift identifier. Legacy records are instead used to establish historical giving activity through available constituent links.
+
+### Opportunity ID Audit
+
+Repeated opportunity identifiers are reviewed as potential duplicate transaction groups. Repetition alone does not establish that a payment is invalid.
+
+```{r}
+opportunity_audit <- map_dfr(c("payments", "soft_credits", "legacy"), function(tbl) {
+  fields <- dbListFields(con, tbl)
+  ids <- fields[gsub("[^a-z0-9]", "", tolower(fields)) == "opportunityid"]
+  if (length(ids) != 1L) return(tibble())
+  id <- dbQuoteIdentifier(con, ids[[1]])
+  dbGetQuery(con, sprintf("
+    SELECT COUNT(*) AS repeated_opportunities,
+           COALESCE(SUM(n), 0) AS rows_in_repeated_groups,
+           COALESCE(SUM(n - 1), 0) AS excess_rows
+    FROM (
+      SELECT %s, COUNT(*) AS n FROM %s
+      WHERE %s IS NOT NULL AND TRIM(CAST(%s AS VARCHAR)) <> ''
+      GROUP BY 1 HAVING COUNT(*) > 1
+    ) AS repeated
+  ", id, dbQuoteIdentifier(con, tbl), id, id)) |>
+    mutate(source_table = tbl, .before = 1)
+})
+
+if (nrow(opportunity_audit) == 0) {
+  opportunity_audit <- tibble(source_table = character(), repeated_opportunities = integer(),
+    rows_in_repeated_groups = integer(), excess_rows = integer())
+}
+
+opportunity_audit |>
+    eda_table("Opportunity ID audit") |>
+    cols_label(source_table = "Source Table",
+               repeated_opportunities = "Repeated Opportunities",
+               rows_in_repeated_groups = "Rows in Repeated Groups",
+               excess_rows = "Excess Rows") |>
+    fmt_integer(columns = -source_table)
+```
+
+## Time-Safe Constituent-Fiscal-Year Analytic Panel
+
+The analytic panel is constructed at the constituent-fiscal-year level, with each observation representing a constituent during a single fiscal year. PBS Utah's fiscal year runs from July through June.
+
+Recognized giving is defined as the sum of qualifying direct payments and deduplicated soft credits attributed to a constituent. This measure reflects donor recognition rather than direct cash revenue received by PBS Utah.
+
+The constituent table represents a snapshot of the available constituent records and does not contain a record creation date. Therefore, historical eligibility is established using the earliest fiscal year in which a constituent has recorded activity across direct payments, soft credits, campaign solicitations, Passport viewing, or linked legacy gifts.
+
+Constituents are included in a feature fiscal year only if their first recorded activity occurred during or before that fiscal year. Organizations, the SYN-ORPHAN sentinel, and constituents without recorded activity are excluded. This approach prevents future constituent activity from establishing eligibility in earlier fiscal years.
+
+Exploratory analysis is restricted to FY2021 through FY2024 feature years, preserving FY2025 features and FY2026 outcomes for independent model evaluation.
+
+```{r}
+# Fiscal year runs July-June: month >= 7 belongs to the following fiscal year.
+fy_case <- function(date_col) {
+  sprintf("CASE WHEN MONTH(%s) >= 7 THEN YEAR(%s) + 1 ELSE YEAR(%s) END", date_col, date_col, date_col)
+}
+
+# Deduplicate soft credits once, before any aggregation.
+invisible(dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE soft_clean AS
+  SELECT DISTINCT * FROM soft_credits
+"))
+
+cat("Soft credit records after deduplication:",
+    scales::comma(dbGetQuery(con, "SELECT COUNT(*) AS n FROM soft_clean")$n), "\n")
+```
+
+
+```{r}
+invisible(dbExecute(con, sprintf("
+  CREATE OR REPLACE TEMP TABLE direct_fy AS
+  SELECT donor_id AS constituent_id, %s AS fiscal_year,
+         SUM(payment_amount) AS direct_amount, COUNT(*) AS direct_payment_count, COUNT(DISTINCT DATE_TRUNC('month', credit_date)) AS payment_months
+  FROM (SELECT DISTINCT * FROM payments) p
+  WHERE payment_amount > 0 AND credit_date IS NOT NULL
+    AND EXISTS (SELECT 1 FROM constituents c WHERE c.\"Constituent ID\" = p.donor_id)
+  GROUP BY 1, 2
+", fy_case("credit_date"))))
+
+cat("Direct giving constituent-fiscal-year records:",
+    scales::comma(dbGetQuery(con, "SELECT COUNT(*) AS n FROM direct_fy")$n), "\n")
+```
+
+
+```{r}
+invisible(dbExecute(con, sprintf("
+  CREATE OR REPLACE TEMP TABLE soft_fy AS
+  SELECT \"Soft Credit Constituent ID\" AS constituent_id, %s AS fiscal_year,
+         SUM(\"Credit Amount\") AS soft_amount, COUNT(*) AS soft_credit_count
+  FROM soft_clean s
+  WHERE \"Credit Amount\" > 0 AND \"Credit Date\" IS NOT NULL
+    AND EXISTS (SELECT 1 FROM constituents c WHERE c.\"Constituent ID\" = s.\"Soft Credit Constituent ID\")
+  GROUP BY 1, 2
+", fy_case("\"Credit Date\""))))
+
+cat("Soft credit constituent-fiscal-year records:",
+    scales::comma(dbGetQuery(con, "SELECT COUNT(*) AS n FROM soft_fy")$n), "\n")
+```
+
+
+```{r}
+# Recognized giving combines direct and soft-credit amounts for donor
+# recognition purposes only; direct_amount alone remains the cash-revenue view.
+invisible(dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE giving_fy AS
+  SELECT
+    COALESCE(d.constituent_id, s.constituent_id) AS constituent_id,
+    COALESCE(d.fiscal_year, s.fiscal_year) AS fiscal_year,
+    COALESCE(d.direct_amount, 0) AS direct_amount,
+    COALESCE(s.soft_amount, 0) AS soft_amount,
+    COALESCE(d.direct_amount, 0) + COALESCE(s.soft_amount, 0) AS recognized_amount,
+    COALESCE(d.direct_payment_count, 0) AS direct_payment_count,
+    COALESCE(d.payment_months, 0) AS payment_months,
+    COALESCE(s.soft_credit_count, 0) AS soft_credit_count
+  FROM direct_fy d
+  FULL OUTER JOIN soft_fy s
+    ON d.constituent_id = s.constituent_id AND d.fiscal_year = s.fiscal_year
+"))
+
+cat("Combined recognized giving constituent-fiscal-year records:",
+    scales::comma(dbGetQuery(con, "SELECT COUNT(*) AS n FROM giving_fy")$n), "\n")
+```
+
+
+```{r}
+# Legacy household gifts: link and recency only, never a per-constituent amount.
+invisible(dbExecute(con, sprintf("
+  CREATE OR REPLACE TEMP TABLE legacy_history AS
+  WITH links AS (
+    SELECT ta_account_id, gift_date, constituent_id_1 AS constituent_id FROM legacy UNION ALL
+    SELECT ta_account_id, gift_date, constituent_id_2 FROM legacy UNION ALL
+    SELECT ta_account_id, gift_date, constituent_id_3 FROM legacy UNION ALL
+    SELECT ta_account_id, gift_date, constituent_id_4 FROM legacy UNION ALL
+    SELECT ta_account_id, gift_date, constituent_id_5 FROM legacy UNION ALL
+    SELECT ta_account_id, gift_date, constituent_id_6 FROM legacy UNION ALL
+    SELECT ta_account_id, gift_date, constituent_id_7 FROM legacy
+  )
+  SELECT constituent_id,
+         COUNT(DISTINCT ta_account_id) AS legacy_linked_accounts,
+         MAX(%s) AS legacy_most_recent_fy
+  FROM links
+  WHERE constituent_id IS NOT NULL AND gift_date < DATE '2020-07-01'
+  GROUP BY 1
+", fy_case("gift_date"))))
+
+cat("Constituents linked to legacy giving history:",
+    scales::comma(dbGetQuery(con, "SELECT COUNT(*) AS n FROM legacy_history")$n), "\n")
+```
+
+
+```{r}
+invisible(dbExecute(con, sprintf("
+  CREATE OR REPLACE TEMP TABLE campaign_fy AS
+  SELECT constituent_id, %s AS fiscal_year,
+         COUNT(*) AS solicitation_count,
+         SUM(CASE WHEN responded THEN 1 ELSE 0 END) AS response_count
+  FROM campaign_members
+  WHERE constituent_id IS NOT NULL
+  GROUP BY 1, 2
+", fy_case("campaign_start_date"))))
+
+cat("Campaign constituent-fiscal-year records:",
+    scales::comma(dbGetQuery(con, "SELECT COUNT(*) AS n FROM campaign_fy")$n), "\n")
+```
+
+
+```{r}
+# Identify individual constituents using the modeling eligibility rules.
+invisible(dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE eligible_population AS
+  SELECT DISTINCT \"Constituent ID\" AS constituent_id
+  FROM constituents
+  WHERE COALESCE(\"Constituent ID\", '') NOT IN ('', 'SYN-ORPHAN')
+    AND COALESCE(\"Constituent Type\", '') NOT ILIKE '%Organization%'
+    AND COALESCE(\"Primary Constituent Type\", '') NOT ILIKE '%Organization%'
+"))
+
+cat(
+  "Individual constituents:",
+  scales::comma(
+    dbGetQuery(con, "SELECT COUNT(*) AS n FROM eligible_population")$n
+  ),
+  "\n"
+)
+```
+
+```{r}
+# Establish the earliest recorded activity across all five data sources.
+
+legacy_union <- paste(
+  sprintf(
+    "SELECT constituent_id_%d AS constituent_id,
+            %s AS activity_fy
+     FROM legacy
+     WHERE constituent_id_%d IS NOT NULL",
+    1:7,
+    fy_case("gift_date"),
+    1:7
+  ),
+  collapse = " UNION ALL "
+)
+
+invisible(dbExecute(con, sprintf("
+  CREATE OR REPLACE TEMP TABLE constituent_existence AS
+
+  WITH activity AS (
+
+    SELECT donor_id AS constituent_id,
+           %s AS activity_fy
+    FROM payments
+
+    UNION ALL
+
+    SELECT \"Soft Credit Constituent ID\" AS constituent_id,
+           %s AS activity_fy
+    FROM soft_credits
+
+    UNION ALL
+
+    SELECT constituent_id,
+           %s AS activity_fy
+    FROM campaign_members
+
+    UNION ALL
+
+    SELECT constituent_id,
+           fiscal_year AS activity_fy
+    FROM passport
+
+    UNION ALL
+
+    %s
+  )
+
+  SELECT
+    p.constituent_id,
+    MIN(a.activity_fy) AS first_activity_fy
+  FROM eligible_population p
+  INNER JOIN activity a
+    ON p.constituent_id = a.constituent_id
+  WHERE a.activity_fy IS NOT NULL
+    AND a.activity_fy <= 2024
+  GROUP BY 1
+",
+  fy_case("credit_date"),
+  fy_case("\"Credit Date\""),
+  fy_case("campaign_start_date"),
+  legacy_union
+)))
+
+cat(
+  "Individuals with recorded activity through FY2024:",
+  scales::comma(
+    dbGetQuery(con, "SELECT COUNT(*) AS n FROM constituent_existence")$n
+  ),
+  "\n"
+)
+```
+
+```{r}
+# Include constituents only after their first recorded activity.
+invisible(dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE feature_grid AS
+  SELECT
+    p.constituent_id,
+    y.feature_fy
+  FROM constituent_existence p
+  CROSS JOIN (
+    SELECT UNNEST([2021, 2022, 2023, 2024]) AS feature_fy
+  ) y
+  WHERE p.first_activity_fy <= y.feature_fy
+"))
+
+cat(
+  "Constituent-feature-year combinations:",
+  scales::comma(
+    dbGetQuery(con, "SELECT COUNT(*) AS n FROM feature_grid")$n
+  ),
+  "\n"
+)
+```
+
+
+```{r}
+invisible(dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE donor_panel AS
+  SELECT
+    f.constituent_id,
+    f.feature_fy,
+    f.feature_fy + 1 AS outcome_fy,
+
+    COALESCE(cur.direct_payment_count, 0) AS current_payment_count,
+    COALESCE(cur.payment_months, 0) AS current_payment_months,
+    COALESCE(cur.direct_amount, 0) AS current_direct_amount,
+    -- Current-feature-year giving (not historical; used as a same-year feature)
+    COALESCE(cur.recognized_amount, 0) AS current_recognized_amount,
+    CASE WHEN COALESCE(cur.recognized_amount, 0) > 0 THEN 1 ELSE 0 END AS donated_current_fy,
+
+    -- Cumulative history through the feature year (strictly time-safe)
+    COALESCE(hist.cumulative_direct_amount, 0) AS cumulative_direct_amount,
+    COALESCE(hist.cumulative_soft_amount, 0) AS cumulative_soft_amount,
+    COALESCE(hist.cumulative_recognized_amount, 0) AS cumulative_recognized_amount,
+    COALESCE(hist.active_giving_years, 0) AS active_giving_years,
+    COALESCE(hist.peak_annual_giving, 0) AS peak_annual_giving,
+    COALESCE(hist.any_soft_credit, 0) AS any_soft_credit_to_date,
+    f.feature_fy - GREATEST(hist.modern_most_recent_fy, lh.legacy_most_recent_fy) AS years_since_last_gift,
+    COALESCE(lh.legacy_linked_accounts, 0) AS legacy_linked_accounts,
+
+    -- Cumulative solicitation exposure through the feature year
+    COALESCE(ch.cumulative_solicitation_count, 0) AS cumulative_solicitation_count,
+    COALESCE(ch.cumulative_response_count, 0) AS cumulative_response_count,
+
+    -- Passport engagement observed in the feature year
+    CASE WHEN pp.constituent_id IS NULL THEN 0 ELSE 1 END AS observed_passport,
+    COALESCE(pp.titles_viewed, 0) AS titles_viewed,
+
+    -- Target: reaching the major-donor threshold in the following fiscal year
+    CASE WHEN COALESCE(nxt.recognized_amount, 0) >= 1200 THEN 1 ELSE 0 END AS major_conversion,
+    COALESCE(nxt.recognized_amount, 0) AS recognized_amount_next_fy
+
+  FROM feature_grid f
+  LEFT JOIN giving_fy cur
+    ON f.constituent_id = cur.constituent_id AND f.feature_fy = cur.fiscal_year
+  LEFT JOIN (
+    SELECT g.constituent_id, fg.feature_fy,
+           SUM(g.direct_amount) AS cumulative_direct_amount,
+           SUM(g.soft_amount) AS cumulative_soft_amount,
+           SUM(g.recognized_amount) AS cumulative_recognized_amount,
+           COUNT(DISTINCT g.fiscal_year) AS active_giving_years,
+           MAX(g.recognized_amount) AS peak_annual_giving,
+           MAX(CASE WHEN g.soft_credit_count > 0 THEN 1 ELSE 0 END) AS any_soft_credit,
+           MAX(g.fiscal_year) AS modern_most_recent_fy
+    FROM feature_grid fg
+    JOIN giving_fy g ON fg.constituent_id = g.constituent_id AND g.fiscal_year <= fg.feature_fy
+    GROUP BY 1, 2
+  ) hist ON f.constituent_id = hist.constituent_id AND f.feature_fy = hist.feature_fy
+  LEFT JOIN legacy_history lh ON f.constituent_id = lh.constituent_id
+  LEFT JOIN (
+    SELECT c.constituent_id, fg.feature_fy,
+           SUM(c.solicitation_count) AS cumulative_solicitation_count,
+           SUM(c.response_count) AS cumulative_response_count
+    FROM feature_grid fg
+    JOIN campaign_fy c ON fg.constituent_id = c.constituent_id AND c.fiscal_year <= fg.feature_fy
+    GROUP BY 1, 2
+  ) ch ON f.constituent_id = ch.constituent_id AND f.feature_fy = ch.feature_fy
+  LEFT JOIN (
+    SELECT constituent_id, fiscal_year, SUM(titles_viewed) AS titles_viewed
+    FROM passport GROUP BY 1, 2
+  ) pp ON f.constituent_id = pp.constituent_id AND f.feature_fy = pp.fiscal_year
+  LEFT JOIN giving_fy nxt
+    ON f.constituent_id = nxt.constituent_id AND f.feature_fy + 1 = nxt.fiscal_year
+"))
+
+cat("Final donor panel observations:",
+    scales::comma(dbGetQuery(con, "SELECT COUNT(*) AS n FROM donor_panel")$n), "\n")
+```
+
+
+```{r}
+# Validate the time-safe constituent-fiscal-year panel.
+panel_validation <- dbGetQuery(con, "
+  SELECT
+    COUNT(*) AS panel_rows,
+    COUNT(DISTINCT constituent_id) AS unique_constituents,
+    COUNT(DISTINCT (constituent_id, feature_fy)) AS unique_keys,
+    MIN(feature_fy) AS first_feature_fy,
+    MAX(feature_fy) AS last_feature_fy,
+    MIN(outcome_fy) AS first_outcome_fy,
+    MAX(outcome_fy) AS last_outcome_fy
+  FROM donor_panel
+")
+
+stopifnot(
+  panel_validation$panel_rows == panel_validation$unique_keys,
+  panel_validation$first_feature_fy == 2021,
+  panel_validation$last_feature_fy == 2024,
+  panel_validation$first_outcome_fy == 2022,
+  panel_validation$last_outcome_fy == 2025
+)
+
+# Verify that no constituent appears before their first recorded activity.
+eligibility_violations <- dbGetQuery(con, "
+  SELECT COUNT(*) AS violations
+  FROM donor_panel d
+  LEFT JOIN constituent_existence e
+    ON d.constituent_id = e.constituent_id
+  WHERE e.first_activity_fy IS NULL
+     OR d.feature_fy < e.first_activity_fy
+")
+
+stopifnot(eligibility_violations$violations == 0)
+
+panel_validation |>
+  gt() |>
+  tab_header(title = "Analytic Panel Validation") |>
+  cols_label(
+    panel_rows = "Panel Observations",
+    unique_constituents = "Unique Constituents",
+    unique_keys = "Unique Constituent-Year Keys",
+    first_feature_fy = "First Feature FY",
+    last_feature_fy = "Last Feature FY",
+    first_outcome_fy = "First Outcome FY",
+    last_outcome_fy = "Last Outcome FY"
+  ) |>
+  fmt_number(
+    columns = c(panel_rows, unique_constituents, unique_keys),
+    decimals = 0
+  )
+```
+
+### Prospect Pool Selection
+
+Compare constituents with zero current recognized giving against those with positive giving below $1,200. Constituents already at the threshold are excluded from both groups.
+
+
+```{r}
+#| output: false
+dbExecute(con, "CREATE TEMP VIEW eligible_prospects AS SELECT * FROM donor_panel WHERE current_recognized_amount >= 0 AND current_recognized_amount < 1200")
+```
+
+```{r}
+coverage <- dbGetQuery(con, "
+ SELECT feature_fy, COUNT(*) AS eligible,
+ SUM(donated_current_fy) AS eligible_positive,
+ SUM(major_conversion) AS conversions,
+ SUM(major_conversion * donated_current_fy) AS conversions_positive
+ FROM eligible_prospects GROUP BY 1 ORDER BY 1
+") |> mutate(prospect_coverage = eligible_positive / eligible,
+ conversion_coverage = if_else(conversions > 0, conversions_positive / conversions, NA_real_))
+coverage |> gt() |> fmt_percent(columns = c(prospect_coverage, conversion_coverage), decimals = 2)
+coverage |> summarise(across(c(eligible, eligible_positive, conversions, conversions_positive), sum)) |>
+ mutate(pool_reduction = 1 - eligible_positive / eligible,
+ conversion_coverage = conversions_positive / conversions) |>
+ gt() |> fmt_percent(columns = c(pool_reduction, conversion_coverage), decimals = 2)
+```
+
+
+```{r}
+current_status <- dbGetQuery(con, "
+  SELECT donated_current_fy, COUNT(*) AS constituent_years, AVG(major_conversion) AS target_rate
+  FROM eligible_prospects GROUP BY 1
+") |>
+  mutate(group = factor(donated_current_fy, levels = c(0, 1),
+    labels = c("No gift in feature year\n", "Gave in feature year\n")))
+
+ggplot(current_status, aes(x = group, y = target_rate, fill = group)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = paste0(percent(target_rate, accuracy = 0.001), "\n(n=", comma(constituent_years), ")")),
+            vjust = -0.3, size = 3.6, lineheight = 0.9) +
+  scale_fill_manual(values = c(orange, blue)) +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.22))) +
+  labs(
+    title = "Major donor conversion rate by current-year giving status",
+    subtitle = "Descriptive comparison, not a causal retention effect",
+    x = NULL, y = "Major donor conversion rate"
+  ) +
+  theme_eda()
+```
+
+
+```{r}
+#| output: false
+
+dbExecute(con, "CREATE TEMP VIEW current_prospects AS SELECT * FROM eligible_prospects WHERE current_recognized_amount > 0")
+```
+
+
+## Exploratory Findings
+
+This section examines the relationship between historical giving and engagement characteristics and major donor conversion. Unless otherwise specified, the analyses are restricted to constituents with annual recognized giving greater than $0 and less than $1,200 during the FY2021–FY2024 development period.
+
+All comparisons are descriptive and associational. The relationships identified in this section inform predictor development but do not establish causality.
+
+### Major Donor Conversion by Fiscal Year
+
+Examining major donor conversion rates across fiscal years provides insight into the prevalence and stability of the target outcome throughout the development period.
+
+```{r}
+target_by_year <- dbGetQuery(con, "
+  SELECT outcome_fy,
+         COUNT(*) AS constituent_years,
+         SUM(major_conversion) AS conversions,
+         AVG(major_conversion) AS target_rate
+  FROM current_prospects
+  WHERE feature_fy BETWEEN 2021 AND 2024
+  GROUP BY 1
+  ORDER BY 1
+")
+
+ggplot(target_by_year, aes(x = factor(outcome_fy), y = target_rate)) +
+  geom_col(fill = blue, width = 0.65) +
+  geom_text(
+    aes(label = paste0(
+      percent(target_rate, accuracy = 0.001),
+      "\n(n = ", comma(conversions), ")"
+    )),
+    vjust = -0.4,
+    size = 3.8
+  ) +
+  scale_y_continuous(
+    labels = percent,
+    expand = expansion(mult = c(0, 0.22))
+  ) +
+  labs(
+    title = "Major donor conversion rate by outcome fiscal year",
+    x = "Outcome fiscal year",
+    y = "Major donor conversion rate"
+  ) +
+  theme_eda()
+```
+
+Major donor conversion rates range from approximately 0.11% to 0.18% across the four development outcome years. Although conversion rates vary by fiscal year, major donor conversion consistently represents a rare outcome.
+
+This substantial class imbalance supports the use of Average Precision as the primary model-selection metric, as conventional classification accuracy would provide limited insight into a model's ability to identify prospective major donors.
+
+### Giving Recency
+
+Giving recency measures the number of fiscal years since a constituent's most recent observed gift. This analysis examines the broader eligible population, including constituents with no recognized giving during the feature year, to evaluate the relationship between giving recency and subsequent major donor conversion.
+
+```{r}
+recency <- dbGetQuery(con, "
+  SELECT
+    CASE
+      WHEN years_since_last_gift IS NULL
+        OR years_since_last_gift > 1000
+        THEN 'No observed prior gift'
+      WHEN years_since_last_gift = 0
+        THEN 'Gave this fiscal year'
+      WHEN years_since_last_gift = 1
+        THEN '1 year since last gift'
+      ELSE '2+ years since last gift'
+    END AS recency_band,
+    COUNT(*) AS constituent_years,
+    SUM(major_conversion) AS conversions,
+    AVG(major_conversion) AS target_rate
+  FROM eligible_prospects
+  GROUP BY 1
+") |>
+  mutate(
+    recency_band = factor(
+      recency_band,
+      levels = c(
+        "Gave this fiscal year",
+        "1 year since last gift",
+        "2+ years since last gift",
+        "No observed prior gift"
+      )
+    )
+  ) |>
+  arrange(recency_band)
+
+ggplot(recency, aes(x = recency_band, y = target_rate)) +
+  geom_col(fill = blue, width = 0.65) +
+  geom_text(
+    aes(label = paste0(
+      percent(target_rate, accuracy = 0.001),
+      "\n(n = ", comma(conversions), ")"
+    )),
+    vjust = -0.3,
+    size = 3.4,
+    lineheight = 0.9
+  ) +
+  scale_y_continuous(
+    labels = percent,
+    expand = expansion(mult = c(0, 0.22))
+  ) +
+  labs(
+    title = "Major donor conversion rate by giving recency",
+    x = "Recency of most recent observed gift",
+    y = "Major donor conversion rate"
+  ) +
+  theme_eda() +
+  theme(axis.text.x = element_text(angle = 12, hjust = 1))
+```
+
+```{r}
+recency |>
+  gt() |>
+  cols_label(
+    recency_band = "Giving Recency",
+    constituent_years = "Eligible Observations",
+    conversions = "Major Donor Conversions",
+    target_rate = "Conversion Rate"
+  ) |>
+  fmt_number(
+    columns = c(constituent_years, conversions),
+    decimals = 0
+  ) |>
+  fmt_percent(
+    columns = target_rate,
+    decimals = 3
+  )
+```
+
+### Passport Engagement
+
+Passport viewing activity provides an additional measure of constituent engagement with PBS Utah. This analysis examines whether current donors with observed Passport activity during the feature fiscal year exhibit different major donor conversion rates than those without recorded activity.
+
+The absence of a Passport record does not necessarily indicate that a constituent lacks a Passport account or has no engagement with PBS Utah. It indicates that no Passport activity was observed in the available data.
+
+```{r}
+passport_status <- dbGetQuery(con, "
+  SELECT observed_passport,
+         COUNT(*) AS constituent_years,
+         SUM(major_conversion) AS conversions,
+         AVG(major_conversion) AS target_rate
+  FROM current_prospects
+  GROUP BY 1
+") |>
+  mutate(
+    group = factor(
+      observed_passport,
+      levels = c(0, 1),
+      labels = c(
+        "No recorded Passport activity",
+        "Observed Passport activity"
+      )
+    )
+  )
+
+ggplot(passport_status, aes(x = group, y = target_rate, fill = group)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(
+    aes(label = paste0(
+      percent(target_rate, accuracy = 0.001),
+      "\n(n = ", comma(conversions), ")"
+    )),
+    vjust = -0.3,
+    size = 3.6,
+    lineheight = 0.9
+  ) +
+  scale_fill_manual(values = c(orange, blue)) +
+  scale_y_continuous(
+    labels = percent,
+    expand = expansion(mult = c(0, 0.22))
+  ) +
+  labs(
+    title = "Major donor conversion rate by Passport observation status",
+    x = NULL,
+    y = "Major donor conversion rate"
+  ) +
+  theme_eda()
+```
+
+```{r}
+passport_status |>
+  select(group, constituent_years, conversions, target_rate) |>
+  gt() |>
+  cols_label(
+    group = "Passport Observation Status",
+    constituent_years = "Eligible Observations",
+    conversions = "Major Donor Conversions",
+    target_rate = "Conversion Rate"
+  ) |>
+  fmt_number(
+    columns = c(constituent_years, conversions),
+    decimals = 0
+  ) |>
+  fmt_percent(
+    columns = target_rate,
+    decimals = 3
+  )
+```
+
+### Solicitation Exposure
+
+Historical solicitation activity provides insight into the extent to which constituents have been contacted by PBS Utah. This analysis examines the relationship between cumulative solicitation exposure through the feature fiscal year and subsequent major donor conversion.
+
+Because fundraising solicitations are not randomly distributed, differences in conversion rates may reflect existing donor characteristics and fundraising targeting strategies rather than the direct effect of solicitation activity.
+
+```{r}
+solicitation <- dbGetQuery(con, "
+  SELECT
+    CASE
+      WHEN cumulative_solicitation_count = 0 THEN '0'
+      WHEN cumulative_solicitation_count = 1 THEN '1'
+      WHEN cumulative_solicitation_count BETWEEN 2 AND 4 THEN '2-4'
+      ELSE '5+'
+    END AS solicitation_band,
+    COUNT(*) AS constituent_years,
+    AVG(major_conversion) AS target_rate
+  FROM current_prospects
+  GROUP BY 1
+") |>
+  mutate(
+    solicitation_band = factor(solicitation_band, levels = c("0", "1", "2-4", "5+"))
+  )
+
+ggplot(solicitation, aes(x = solicitation_band, y = target_rate)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(aes(label = percent(target_rate, accuracy = 0.01)),
+            position = position_dodge(width = 0.7), vjust = -0.4, size = 3.2) +
+  
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.18))) +
+  labs(
+    title = "Major donor conversion rate by cumulative solicitation exposure",
+    subtitle = "Current donors only; targeting is not random",
+    x = "Cumulative solicitations through feature fiscal year", y = "Major donor conversion rate"
+  ) +
+  theme_eda()
+```
+
+### Payment Frequency and Recurring Giving
+
+Direct payment frequency excludes soft credits. Payments in at least 10 distinct months of a fiscal year provide an exploratory proxy for monthly sustainers, not a verified recurring-gift designation. Partial-year sustainers and other payment schedules may be missed.
+
+```{r}
+frequency <- dbGetQuery(con, "SELECT CASE WHEN current_payment_count = 0 THEN '0'
+ WHEN current_payment_count = 1 THEN '1' WHEN current_payment_count <= 5 THEN '2-5'
+ WHEN current_payment_count <= 11 THEN '6-11' ELSE '12+' END AS frequency_band,
+ COUNT(*) AS prospects, SUM(major_conversion) AS conversions,
+ AVG(major_conversion) AS conversion_rate, AVG(current_recognized_amount) AS mean_giving
+ FROM current_prospects GROUP BY 1") |>
+ mutate(frequency_band = factor(frequency_band, levels = c('0','1','2-5','6-11','12+')))
+eda_table(frequency, "Direct payment frequency and conversion") |>
+ fmt_percent(columns = conversion_rate, decimals = 2) |> fmt_currency(columns = mean_giving)
+ggplot(frequency, aes(frequency_band, conversion_rate)) + geom_col(fill = blue) +
+ scale_y_continuous(labels = percent) + labs(x = "Direct payments in feature year", y = "Major donor conversion rate") + theme_eda()
+
+recurring <- dbGetQuery(con, "SELECT CASE WHEN current_payment_months >= 10 THEN '10+ payment months'
+ ELSE 'Fewer than 10 payment months' END AS payment_pattern,
+ COUNT(*) AS prospects, AVG(current_recognized_amount) AS mean_giving,
+ AVG(major_conversion) AS conversion_rate FROM current_prospects GROUP BY 1")
+eda_table(recurring, "Recurring payment proxy") |> fmt_currency(columns = mean_giving) |>
+ fmt_percent(columns = conversion_rate, decimals = 2)
+```
+
+### Historical Giving Amounts
+
+```{r}
+giving_bands <- dbGetQuery(con, "SELECT CASE WHEN current_recognized_amount < 100 THEN 'Under $100' WHEN current_recognized_amount < 500 THEN '$100-$499' WHEN current_recognized_amount < 1000 THEN '$500-$999' ELSE '$1,000-$1,199' END AS giving_band, COUNT(*) AS prospects, SUM(major_conversion) AS conversions, AVG(major_conversion) AS conversion_rate FROM current_prospects GROUP BY 1 ORDER BY MIN(current_recognized_amount)")
+giving_bands |> gt() |> fmt_percent(columns = conversion_rate, decimals = 2)
+```
+
+### Exploratory Findings Summary
+
+The exploratory analysis demonstrates that historical giving behavior and constituent engagement provide useful information for identifying prospective major donors. Restricting the prospect pool to current donors substantially reduces the number of eligible constituents while retaining the majority of historical major donor conversions.
+
+Current and historical recognized giving amounts appear particularly informative, with constituents who have previously demonstrated greater giving capacity exhibiting higher subsequent major donor conversion rates. Payment frequency, recurring giving behavior, Passport engagement, and solicitation exposure provide additional characteristics for consideration during predictive modeling.
+
+These findings support the use of historical giving characteristics as benchmark predictors and motivate the evaluation of additional predictor configurations. However, descriptive associations do not necessarily translate into improved predictive performance. The incremental value of each predictor configuration will therefore be evaluated through chronological model validation.
+
+## Modeling Implications and Limitations
+
+- **Current-year giving status is an important consideration in defining the prospect pool.** Constituents with positive recognized giving during the feature fiscal year account for the substantial majority of historical major donor conversions. Restricting the prospect pool to constituents with annual recognized giving greater than $0 and less than $1,200 substantially reduces the number of eligible prospects while retaining most historical conversions. However, this approach sacrifices the opportunity to identify some major donor conversions among constituents with no current-year giving.
+
+- **Current and historical recognized giving amounts are important indicators of major donor conversion.** Constituents with higher current and peak annual recognized giving exhibit substantially higher conversion rates. These characteristics, alongside the number of active giving years and whether a constituent has received a soft credit, establish a common benchmark against which additional predictor configurations can be evaluated.
+
+- **Giving recency supports the decision to focus on current donors.** Although recency provides a useful distinction between current and lapsed donors in the broader eligible population, conventional years-since-last-gift measures provide limited predictive value within the restricted prospect pool because all included constituents have recorded giving during the feature fiscal year. Alternative measures of historical giving consistency may provide more meaningful differentiation.
+
+- **Payment frequency and recurring giving behavior may provide additional predictive information.** Differences in major donor conversion rates across payment frequency and recurring giving groups suggest that giving patterns should be evaluated alongside giving amounts. However, recurring payment behavior should not automatically be interpreted as an indication of greater giving capacity or willingness to increase contributions.
+
+- **Passport observation status may be a useful predictor, but observed and unobserved activity must remain distinct.** The absence of a Passport record does not necessarily indicate a lack of engagement with PBS Utah. Passport predictors should be evaluated against the common giving-history benchmark to determine whether they provide incremental predictive value beyond established giving characteristics.
+
+- **Solicitation exposure is descriptive, not causal.** Fundraisers may direct solicitations toward constituents they already believe are likely to respond or increase their giving. Only solicitation and response information available through the feature fiscal year should be used as predictors. Any observed association between solicitation exposure and major donor conversion may reflect existing fundraising strategies rather than the direct effect of solicitation activity.
+
+- **Major donor conversion represents a highly imbalanced classification problem.** Relatively few eligible constituents reach or exceed the $1,200 annual recognized-giving threshold in the following fiscal year. Average Precision should serve as the primary model-selection metric, with ROC AUC and Brier score providing complementary measures of discrimination and probability prediction error. Performance should also be evaluated at practical prospect list sizes to assess the model's usefulness for fundraising prioritization.
+
+- **Validation should be chronological rather than based on a random row split.** Model development uses FY2021 through FY2024 feature years and their corresponding following-year outcomes. FY2025 features and FY2026 outcomes are reserved for independent model evaluation. This approach reflects how the model would be applied in practice while preventing future outcomes from influencing model selection.
+
+- **Recognized giving is not equivalent to direct cash contributions.** The major donor threshold incorporates both direct payments and soft credits. Consequently, a constituent reaching the $1,200 threshold does not necessarily represent an equivalent amount of direct financial support to PBS Utah.
+
+- **Historical data availability and source-system limitations must be considered.** Differences in fiscal-year coverage, legacy household relationships, constituent record availability, and campaign response timing may affect the completeness and accuracy of historical predictors. All predictors must be constructed using information available through the feature fiscal year to minimize the risk of outcome leakage.
+
+- **These data are synthetic, and all relationships reported in this notebook are descriptive and associational.** The findings do not establish that any observed behavior causes major donor conversion. Fundraising targeting, self-selection, and unobserved constituent characteristics may explain some of the relationships identified. The predictive model should therefore serve as a tool to support fundraising prioritization rather than replace professional judgment.
+
+## Reproducibility, Individual Contribution, and AI-Use Note
+
+Place the source CSV files in a folder named `Data_Files` at the root of the repository, install the packages in the `requirements.R` file, and run `quarto render "EDA Notebooks/EDA.qmd"` in a clean R session.
+
+- Owen Simon: data inventory, source-table grain documentation, legacy household-gift handling, and relationship/referential-integrity checks.
+
+- Abdullah Khan: time-safe panel design, the recognized-giving target definition, soft-credit deduplication logic, and systematic data-quality checks.
+
+- Tama Wihongi: giving-concentration analysis, major-gift segmentation framing, and solicitation-response interpretation.
+
+- Clahan Tran: Passport engagement analysis, missing-Passport handling (treating an absent record as a distinct unobserved state rather than zero engagement), and retention interpretation.
+
+
+AI assistance was used to revise notebook structure, SQL queries, and exploratory analyses. AI assistance was not used to generate findings that were not independently verified against the data.
+
+
+```{r}
+dbDisconnect(con, shutdown = TRUE)
+```

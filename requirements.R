@@ -1,0 +1,18 @@
+install.packages(c(
+  tidyverse,
+  DBI,
+  here,
+  duckdb,
+  scales,
+  gt,
+  tidymodels,
+  glmnet,
+  rpart,
+  ranger,
+  xgboost,
+  foreach,
+  doParallel,
+  parallel,
+  ggplot2,
+  patchwork)
+)
